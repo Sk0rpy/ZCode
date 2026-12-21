@@ -21,6 +21,13 @@ export async function openFileUrlInDefaultApp(
 ): Promise<void> {
   try {
     const filePath = fileURLToPath(url);
+    // Bug 原因：Windows 上 file://server/share/a.html 会解码成 \\server\share\a.html，后续 realpath 在可执行文件确认框
+    // 之前就会连接远端 SMB，可能泄露 NTLM 凭据；URL 可来自第三方（如 MCP 服务器的 authorization_endpoint）。
+    // file: URL 只表示本机文件，网络共享必须在任何文件系统访问之前拒绝；规则见 docs/desktop-html-preview-open.md。
+    if (/^[\\/]{2}/.test(filePath)) {
+      logger.warn("[open-external] 已拒绝指向网络共享的 file URL", { host: new URL(url).host });
+      return;
+    }
     await openPathInDefaultApp(filePath, logger, confirmExecutableOpen);
   } catch (error) {
     logger.warn("[open-external] file URL 打开失败", {
