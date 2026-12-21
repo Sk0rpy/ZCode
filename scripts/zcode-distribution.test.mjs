@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { patchNodePtyPrebuilds } from "./zcode-distribution/assets.mjs";
@@ -149,33 +151,104 @@ test("Web mode passes its runtime configuration and terminates its child on shut
   assert.deepEqual(await exited, [0, null]);
 });
 
-test("installer creates zcode and the installed command defaults to CLI", async (t) => {
+async function installerFixture(t) {
   const { directory, root } = await fixture(t);
   const downloads = join(directory, "downloads");
   const releaseDir = join(downloads, "releases/1.2.3");
+  const archive = join(releaseDir, "zcode-1.2.3.tar.gz");
   await mkdir(releaseDir, { recursive: true });
-  await exec("tar", ["-czf", join(releaseDir, "zcode-1.2.3.tar.gz"), "-C", directory, "zcode"]);
-  await writeFile(
-    join(downloads, "latest.json"),
-    JSON.stringify({ version: "1.2.3", tarball: "zcode-1.2.3.tar.gz" }),
-  );
+  await exec("tar", ["-czf", archive, "-C", directory, "zcode"]);
+  const sha256 = createHash("sha256")
+    .update(await readFile(archive))
+    .digest("hex");
   const installer = join(directory, "install.sh");
   await writeFile(installer, installScriptSource(`file://${downloads}/`));
   const installRoot = join(directory, "installed");
   const bin = join(directory, "bin");
-  await exec("sh", [installer], {
-    env: {
-      ...process.env,
-      ZCODE_DIST_BASE_URL: `file://${downloads}/`,
-      ZCODE_DIST_HOME: installRoot,
-      ZCODE_DIST_BIN_DIR: bin,
+  return {
+    directory,
+    root,
+    archive,
+    installRoot,
+    bin,
+    async install(overrides = {}) {
+      await writeFile(
+        join(downloads, "latest.json"),
+        JSON.stringify({ version: "1.2.3", tarball: "zcode-1.2.3.tar.gz", sha256, ...overrides }),
+      );
+      return exec("sh", [installer], {
+        env: {
+          ...process.env,
+          ZCODE_DIST_BASE_URL: `file://${downloads}/`,
+          ZCODE_DIST_HOME: installRoot,
+          ZCODE_DIST_BIN_DIR: bin,
+        },
+      });
     },
-  });
+  };
+}
+
+test("installer creates zcode and the installed command defaults to CLI", async (t) => {
+  const { directory, root, bin, install } = await installerFixture(t);
+  await install();
   await rm(root, { recursive: true });
   const result = await exec(join(bin, "zcode"), [], { cwd: directory });
   assert.deepEqual(JSON.parse(result.stdout).argv, []);
   const webHelp = await exec(join(bin, "zcode"), ["--web", "--help"]);
   assert.match(webHelp.stdout, /zcode --web/);
+});
+
+test("installer refuses an archive whose checksum is missing or wrong and keeps the old install", async (t) => {
+  const { bin, installRoot, install } = await installerFixture(t);
+  await install();
+  const marker = join(installRoot, "releases/1.2.3/marker");
+  await writeFile(marker, "existing install");
+  for (const [sha256, message] of [
+    [undefined, /latest\.json has no sha256/],
+    ["", /latest\.json has no sha256/],
+    ["0".repeat(64), /checksum mismatch for zcode-1\.2\.3\.tar\.gz/],
+  ]) {
+    await assert.rejects(install({ sha256 }), message);
+    assert.equal(await readFile(marker, "utf8"), "existing install");
+  }
+  assert.equal((await exec(join(bin, "zcode"), ["--version"])).stdout.trim(), "1.2.3");
+});
+
+test("installer rejects latest.json names that would leave the release directory", async (t) => {
+  const { archive, directory, installRoot, install } = await installerFixture(t);
+  // Bug 回归：version 会拼进 rm -rf "$INSTALL_DIR/releases/$VERSION"，"../../victim" 会删除安装目录之外的内容。
+  const victim = join(directory, "victim/keep.txt");
+  await mkdir(join(directory, "victim"));
+  await writeFile(victim, "keep");
+  // 让 "../../victim" 对应的下载也能成功，否则旧实现会先因 404 退出，测不到删除。
+  await cp(archive, join(directory, "victim/zcode-1.2.3.tar.gz"));
+  await mkdir(join(installRoot, "releases"), { recursive: true });
+  for (const version of ["../../victim", "..", ".", "", "a/b", "1.2.3+build", "1 2", "$(id)"]) {
+    await assert.rejects(install({ version }), /invalid version in latest\.json/, version);
+  }
+  for (const tarball of ["../zcode-1.2.3.tar.gz", "..", "", "a/b.tar.gz"]) {
+    await assert.rejects(install({ tarball }), /invalid tarball name in latest\.json/, tarball);
+  }
+  assert.equal(await readFile(victim, "utf8"), "keep");
+});
+
+test("build-zcode rejects a version its own installer would refuse", async (t) => {
+  const outDir = await realpath(await mkdtemp(join(tmpdir(), "zcode-distribution-out-")));
+  t.after(() => rm(outDir, { recursive: true, force: true }));
+  const script = new URL("./build-zcode.mjs", import.meta.url);
+  for (const version of ["../escape", "..", "1.2.3+build"]) {
+    await assert.rejects(
+      exec(process.execPath, [
+        fileURLToPath(script),
+        "--skip-build",
+        `--version=${version}`,
+        `--out-dir=${outDir}`,
+        "--base-url=http://127.0.0.1/",
+      ]),
+      /Invalid release version/,
+      version,
+    );
+  }
 });
 
 test("node-pty prebuild patch keeps the official native that matches the official JS", async (t) => {
